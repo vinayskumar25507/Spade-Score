@@ -1,4 +1,4 @@
-const CACHE_NAME = 'spade-score-v1';
+const CACHE_NAME = 'spade-score-v2';
 const ASSETS = [
   './',
   './index.html',
