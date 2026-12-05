@@ -1,0 +1,19 @@
+{
+  "name": "Spade Score",
+  "short_name": "Spade Score",
+  "description": "Clean table scorekeeper for 7 Games, 250 Pool, and Custom Rummy.",
+  "start_url": "./",
+  "scope": "./",
+  "display": "standalone",
+  "orientation": "portrait",
+  "background_color": "#0b1f17",
+  "theme_color": "#0b1f17",
+  "icons": [
+    {
+      "src": "./icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}
