@@ -2232,28 +2232,52 @@
     /* =========================================================================
        VIEW 3: MATCH SUMMARY SCREEN (SMOOTH NATIVE SCROLL FROM ANYWHERE)
        ========================================================================= */
-    function renderPodiumSlot(player, medal, isCenter, hasRounds, stats) {
+    function getRankMedal(rank) {
+      if (rank === 1) return '🥇';
+      if (rank === 2) return '🥈';
+      if (rank === 3) return '🥉';
+      return '';
+    }
+
+    function getPodiumMinHeight(rank) {
+      if (rank === 1) return 142;
+      if (rank === 2) return 126;
+      return 114;
+    }
+
+    function renderPodiumSlot(player, fallbackMedal, isCenter, hasRounds, stats) {
       if (!player) {
+        const emptyRank = isCenter ? 1 : (fallbackMedal === '🥈' ? 2 : 3);
+        const minH = getPodiumMinHeight(emptyRank);
         return `
-          <div class="${isCenter ? 'p-3.5' : 'p-3'} rounded-2xl bg-subtle border border-app">
-            <div class="${isCenter ? 'text-2xl' : 'text-xl'} leading-none mb-1.5">${medal}</div>
+          <div class="flex flex-col justify-center ${isCenter ? 'p-3.5' : 'p-3'} rounded-2xl bg-subtle border border-app" style="min-height: ${minH}px;">
+            <div class="${isCenter ? 'text-2xl' : 'text-xl'} leading-none mb-1.5">${fallbackMedal}</div>
             <div class="text-xs font-bold text-main truncate">—</div>
           </div>
         `;
       }
+
+      const displayRank = hasRounds ? player.rank : (isCenter ? 1 : (fallbackMedal === '🥈' ? 2 : 3));
+      const medal = getRankMedal(displayRank) || fallbackMedal;
+      const isFirst = displayRank === 1;
+      const minH = getPodiumMinHeight(displayRank);
       const isTied = hasRounds && !player.eliminated && (stats.activeScoreCounts[player.total] || 0) > 1;
-      const isLeadTie = isTied && player.total === stats.leaderScore;
-      const cardClass = isCenter
-        ? (isLeadTie ? 'p-3.5 rounded-2xl bg-tie-lead border shadow-sm' : 'p-3.5 rounded-2xl bg-gold-soft border shadow-sm')
-        : (isLeadTie ? 'p-3 rounded-2xl bg-tie-lead border' : 'p-3 rounded-2xl bg-subtle border border-app');
-      const scoreClass = isCenter
+      const isLeadTie = isTied && isFirst;
+
+      const cardClass = isFirst
+        ? (isLeadTie
+            ? 'flex flex-col justify-center p-3.5 rounded-2xl bg-tie-lead border shadow-sm'
+            : 'flex flex-col justify-center p-3.5 rounded-2xl bg-gold-soft border shadow-sm')
+        : 'flex flex-col justify-center p-3 rounded-2xl bg-subtle border border-app';
+
+      const scoreClass = isFirst
         ? (isLeadTie ? 'text-base font-extrabold text-tie-lead' : 'text-base font-extrabold text-gold')
-        : (isLeadTie ? 'text-sm font-extrabold text-tie-lead' : 'text-sm font-extrabold text-muted');
+        : 'text-sm font-extrabold text-muted';
 
       return `
-        <div class="${cardClass}">
-          <div class="${isCenter ? 'text-2xl' : 'text-xl'} leading-none mb-1.5">${medal}</div>
-          <div class="${isCenter ? 'text-sm font-extrabold' : 'text-xs font-bold'} text-main truncate">${escapeHtml(player.name)}</div>
+        <div class="${cardClass}" style="min-height: ${minH}px;">
+          <div class="${isFirst ? 'text-2xl' : 'text-xl'} leading-none mb-1.5">${medal}</div>
+          <div class="${isFirst ? 'text-sm font-extrabold' : 'text-xs font-bold'} text-main truncate">${escapeHtml(player.name)}</div>
           <div class="${scoreClass} tabular-nums mt-0.5">${player.total} pts</div>
           ${isTied ? `
             <div class="mt-1.5">
@@ -2339,10 +2363,10 @@
               ` : ''}
 
               <div class="space-y-2">
-                ${winners.map((w, i) => `
+                ${winners.map(w => `
                   <div class="flex items-center justify-between p-3 rounded-xl bg-gold-soft border">
                     <div class="flex items-center gap-2 min-w-0">
-                      <span class="text-sm">${['🥇', '🥈', '🥉'][i]}</span>
+                      <span class="text-sm">${getRankMedal(w.rank) || `#${w.rank}`}</span>
                       <span class="text-sm font-bold text-main truncate">${escapeHtml(w.name)}</span>
                     </div>
                     <span class="text-sm font-extrabold text-gold tabular-nums shrink-0">${formatRupees(shareEach)}</span>
@@ -2496,10 +2520,9 @@
         `Rounds: ${state.rounds.length}`,
         ''
       ];
-      const medals = ['🥇', '🥈', '🥉'];
       lines.push('*Standings:*');
-      stats.ranked.forEach((p, idx) => {
-        const prefix = medals[idx] || `${p.rank}.`;
+      stats.ranked.forEach(p => {
+        const prefix = getRankMedal(p.rank) || `${p.rank}.`;
         lines.push(`${prefix} ${p.name}: ${p.total} pts${p.eliminated ? ' (Out)' : ''}`);
       });
 
@@ -2756,6 +2779,22 @@
           });
         });
 
+        function syncPlayerChipStyles(pid) {
+          const currentTag = draft[pid]?.tag;
+          const isWin = winnerId === pid;
+          document.querySelectorAll(`[data-chip="${pid}"]`).forEach(chipBtn => {
+            const chipTag = chipBtn.dataset.tag;
+            const isActive = !isWin && currentTag === chipTag;
+            const isFull = chipTag === 'full';
+            chipBtn.classList.toggle('bg-primary', isActive && !isFull);
+            chipBtn.classList.toggle('bg-danger-soft', isActive && isFull);
+            chipBtn.classList.toggle('border-transparent', isActive);
+            chipBtn.classList.toggle('bg-surface', !isActive);
+            chipBtn.classList.toggle('border-app', !isActive);
+            chipBtn.classList.toggle('text-muted', !isActive);
+          });
+        }
+
         document.querySelectorAll('[data-score-input]').forEach(inp => {
           inp.addEventListener('input', () => {
             const pid = inp.dataset.scoreInput;
@@ -2767,6 +2806,7 @@
               draft[pid].rawPoints = '';
               draft[pid].tag = 'custom';
               if (previewEl) previewEl.textContent = '×2';
+              syncPlayerChipStyles(pid);
               persistDraft();
               return;
             }
@@ -2781,6 +2821,7 @@
             }
             draft[pid].rawPoints = num;
             if (previewEl) previewEl.textContent = `×2 = ${num * 2}`;
+            syncPlayerChipStyles(pid);
             persistDraft();
           });
         });
