@@ -33,6 +33,12 @@
       --gold: #b45309;
       --gold-bg: #fef6e4;
       --gold-border: #f2d28b;
+      --tie-lead: #0284c7;
+      --tie-lead-bg: rgba(2, 132, 199, 0.11);
+      --tie-lead-border: rgba(2, 132, 199, 0.36);
+      --tie-other: #7c3aed;
+      --tie-other-bg: rgba(124, 58, 237, 0.10);
+      --tie-other-border: rgba(124, 58, 237, 0.34);
       --suit-red: #dc2626;
       --suit-black: #181c1a;
       --danger: #dc2626;
@@ -60,6 +66,12 @@
       --gold: #f59e0b;
       --gold-bg: rgba(245, 158, 11, 0.13);
       --gold-border: rgba(245, 158, 11, 0.36);
+      --tie-lead: #38bdf8;
+      --tie-lead-bg: rgba(56, 189, 248, 0.16);
+      --tie-lead-border: rgba(56, 189, 248, 0.42);
+      --tie-other: #a78bfa;
+      --tie-other-bg: rgba(167, 139, 250, 0.16);
+      --tie-other-border: rgba(167, 139, 250, 0.40);
       --suit-red: #ef4444;
       --suit-black: #f3f6f4;
       --danger: #ef4444;
@@ -148,8 +160,13 @@
     .bg-primary-soft { background-color: var(--primary-soft); color: var(--primary); }
     .text-gold { color: var(--gold); }
     .bg-gold-soft { background-color: var(--gold-bg); border-color: var(--gold-border); color: var(--gold); }
+    .bg-tie-lead { background-color: var(--tie-lead-bg); border-color: var(--tie-lead-border); color: var(--tie-lead); }
+    .bg-tie-other { background-color: var(--tie-other-bg); border-color: var(--tie-other-border); color: var(--tie-other); }
+    .text-tie-lead { color: var(--tie-lead); }
+    .text-tie-other { color: var(--tie-other); }
     .text-danger { color: var(--danger); }
     .bg-danger-soft { background-color: var(--danger-soft); color: var(--danger); }
+    .bg-danger-solid { background-color: var(--danger); color: #ffffff; }
     .suit-red { color: var(--suit-red); }
     .suit-black { color: var(--suit-black); }
 
@@ -215,7 +232,14 @@
     const MATCH_KEY = 'spade_score_state_v1';
     const GROUPS_KEY = 'spade_score_groups_v1';
     const THEME_KEY = 'spade_score_theme_v1';
+    const LEGACY_SAVED_MATCH_KEY = 'spade_score_saved_match_v1';
+    const SAVED_MATCHES_KEY = 'spade_score_saved_matches_v1';
+    const DRAFT_KEY = 'spade_score_round_draft_v1';
+
     const BUYIN_PRESETS = [20, 50, 100, 200, 500];
+    const MIN_LOSER_POINTS = 2; // Only the round winner gets 0; losing hands carry min 2 pts
+    const SAVED_MATCH_TTL_MS = 24 * 60 * 60 * 1000; // 24 hours auto-expiry
+    const MAX_SAVED_MATCHES = 5; // Keep Home screen tidy
 
     const DEFAULT_CUSTOM = {
       format: 'fixed',      // 'fixed' | 'pool' | 'open'
@@ -230,6 +254,7 @@
 
     const DEFAULT_STATE = {
       view: 'setup',           // 'setup' | 'match' | 'summary'
+      activeMatchId: null,     // Unique ID for active match (tracks updates across save/resume)
       mode: '7games',          // '7games' | 'pool250' | 'custom'
       customRules: { ...DEFAULT_CUSTOM },
       setupPlayers: [],
@@ -241,15 +266,17 @@
       sheetMode: 'scores',     // 'scores' | 'gap'
       compareA: null,
       compareB: null,
-      players: [],             // { id, name, joinedRound, startingScore, buyInsPaid }
-      rounds: [],              // { id, winnerId, scores: { [pid]: { points, tag } }, reentries?: { [pid]: { fromScore, toScore } } }
+      players: [],             // { id, name, joinedRound, startingScore }
+      rounds: [],              // { id, winnerId, scores: { [pid]: { points, rawPoints?, tag } }, reentries?: { [pid]: { fromScore, toScore } } }
       splitCount: 1,           // 1 | 2 | 3 (money games only)
       expandedPlayerIds: {},
       menuOpen: false
     };
 
+    let storageWarningShown = false;
     let state = loadMatchState();
     let savedGroups = loadGroups();
+    let savedMatches = loadSavedMatches();
     let toastTimer = null;
 
     /* =========================================================================
@@ -263,7 +290,7 @@
     }
 
     /* =========================================================================
-       2. THEME ENGINE (IVORY TABLE / MIDNIGHT FELT)
+       2. THEME ENGINE & SHARED HEADER ICONS
        ========================================================================= */
     function initTheme() {
       let theme = null;
@@ -279,7 +306,7 @@
       const metaTheme = document.querySelector('meta[name="theme-color"]');
       if (metaTheme) metaTheme.setAttribute('content', theme === 'dark' ? '#0b1f17' : '#f7f5f0');
       if (persist) {
-        try { localStorage.setItem(THEME_KEY, theme); } catch (e) {}
+        safeStorageSet(THEME_KEY, theme);
       }
     }
 
@@ -309,11 +336,48 @@
       `;
     }
 
+    function renderHomeIconBtn() {
+      return `
+        <button type="button" data-go-home aria-label="Go to Home" title="Home"
+          class="w-9 h-9 rounded-xl bg-subtle border border-app flex items-center justify-center text-main btn-press shrink-0">
+          <svg class="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2.2">
+            <path stroke-linecap="round" stroke-linejoin="round" d="M3 10.5L12 3l9 7.5" />
+            <path stroke-linecap="round" stroke-linejoin="round" d="M5 9.5V20a1 1 0 001 1h4.5v-6h3v6H18a1 1 0 001-1V9.5" />
+          </svg>
+        </button>
+      `;
+    }
+
     /* =========================================================================
-       3. STORAGE & UTILITY HELPERS
+       3. STORAGE, MULTI-MATCH EXPIRY & UTILITY HELPERS
        ========================================================================= */
     function cloneSafe(obj) {
       return JSON.parse(JSON.stringify(obj));
+    }
+
+    function parseNonNeg(val, fallback) {
+      if (val === '' || val === null || val === undefined) return fallback;
+      const n = Number(val);
+      return Number.isFinite(n) ? Math.max(0, n) : fallback;
+    }
+
+    function safeStorageSet(key, val) {
+      try {
+        localStorage.setItem(key, val);
+        return true;
+      } catch (e) {
+        if (!storageWarningShown) {
+          storageWarningShown = true;
+          setTimeout(() => showToast('Storage unavailable — scores may not persist after closing'), 50);
+        }
+        return false;
+      }
+    }
+
+    function safeStorageRemove(key) {
+      try {
+        localStorage.removeItem(key);
+      } catch (e) {}
     }
 
     function loadMatchState() {
@@ -327,7 +391,6 @@
           customRules: { ...DEFAULT_CUSTOM, ...(parsed.customRules || {}) },
           menuOpen: false
         };
-        // Backward compatibility if migrating from older saved state without buyInPreset/buyInCustom
         if (parsed.buyInPreset === undefined && parsed.buyInCustom === undefined) {
           const b = Math.max(0, Number(parsed.buyIn) || 0);
           if (BUYIN_PRESETS.includes(b)) {
@@ -338,6 +401,25 @@
             merged.buyInCustom = b;
           }
         }
+        // Boot-time sanity guards
+        if (!['setup', 'match', 'summary'].includes(merged.view)) merged.view = 'setup';
+        if (!['7games', 'pool250', 'custom'].includes(merged.mode)) merged.mode = '7games';
+        if (!['leaderboard', 'sheet', 'compare'].includes(merged.matchTab)) merged.matchTab = 'leaderboard';
+        if (!['scores', 'gap'].includes(merged.sheetMode)) merged.sheetMode = 'scores';
+        if (!Array.isArray(merged.setupPlayers)) merged.setupPlayers = [];
+        if (!Array.isArray(merged.players)) merged.players = [];
+        if (!Array.isArray(merged.rounds)) merged.rounds = [];
+        if (!merged.expandedPlayerIds || typeof merged.expandedPlayerIds !== 'object') merged.expandedPlayerIds = {};
+
+        // Prevent booting into a broken/empty match or summary screen
+        if ((merged.view === 'match' || merged.view === 'summary') && merged.players.length < 2) {
+          merged.view = 'setup';
+          merged.activeMatchId = null;
+          merged.players = [];
+          merged.rounds = [];
+        } else if ((merged.view === 'match' || merged.view === 'summary') && !merged.activeMatchId) {
+          merged.activeMatchId = uid();
+        }
         return merged;
       } catch (e) {
         return cloneSafe(DEFAULT_STATE);
@@ -345,9 +427,7 @@
     }
 
     function saveMatchState() {
-      try {
-        localStorage.setItem(MATCH_KEY, JSON.stringify({ ...state, menuOpen: false }));
-      } catch (e) {}
+      safeStorageSet(MATCH_KEY, JSON.stringify({ ...state, menuOpen: false }));
     }
 
     function loadGroups() {
@@ -362,9 +442,161 @@
     }
 
     function saveGroups() {
+      safeStorageSet(GROUPS_KEY, JSON.stringify(savedGroups));
+    }
+
+    function isValidSavedMatchEntry(entry, now) {
+      return Boolean(
+        entry &&
+        typeof entry === 'object' &&
+        Array.isArray(entry.players) &&
+        entry.players.length >= 2 &&
+        entry.expiresAt &&
+        now < Number(entry.expiresAt)
+      );
+    }
+
+    function saveSavedMatchesList() {
+      if (savedMatches.length === 0) {
+        safeStorageRemove(SAVED_MATCHES_KEY);
+      } else {
+        safeStorageSet(SAVED_MATCHES_KEY, JSON.stringify(savedMatches));
+      }
+    }
+
+    function loadSavedMatches() {
+      const now = Date.now();
+      let list = [];
+      let needsWrite = false;
+
       try {
-        localStorage.setItem(GROUPS_KEY, JSON.stringify(savedGroups));
-      } catch (e) {}
+        const raw = localStorage.getItem(SAVED_MATCHES_KEY);
+        if (raw) {
+          const parsed = JSON.parse(raw);
+          if (Array.isArray(parsed)) {
+            list = parsed
+              .filter(item => isValidSavedMatchEntry(item, now))
+              .map(item => ({ ...item, id: item.id || uid() }));
+            if (list.length !== parsed.length) needsWrite = true;
+          } else {
+            needsWrite = true;
+          }
+        }
+      } catch (e) {
+        needsWrite = true;
+      }
+
+      // Migrate legacy single saved match if present
+      try {
+        const legacyRaw = localStorage.getItem(LEGACY_SAVED_MATCH_KEY);
+        if (legacyRaw) {
+          const legacy = JSON.parse(legacyRaw);
+          if (isValidSavedMatchEntry(legacy, now)) {
+            const migrated = { ...legacy, id: legacy.id || uid() };
+            if (!list.some(x => x.id === migrated.id)) {
+              list.unshift(migrated);
+            }
+          }
+          safeStorageRemove(LEGACY_SAVED_MATCH_KEY);
+          needsWrite = true;
+        }
+      } catch (e) {
+        safeStorageRemove(LEGACY_SAVED_MATCH_KEY);
+      }
+
+      list.sort((a, b) => (Number(b.savedAt) || 0) - (Number(a.savedAt) || 0));
+      if (list.length > MAX_SAVED_MATCHES) {
+        list = list.slice(0, MAX_SAVED_MATCHES);
+        needsWrite = true;
+      }
+
+      if (needsWrite) {
+        if (list.length === 0) safeStorageRemove(SAVED_MATCHES_KEY);
+        else safeStorageSet(SAVED_MATCHES_KEY, JSON.stringify(list));
+      }
+      return list;
+    }
+
+    function pruneExpiredSavedMatches() {
+      const now = Date.now();
+      const before = savedMatches.length;
+      savedMatches = savedMatches.filter(item => isValidSavedMatchEntry(item, now));
+      if (savedMatches.length !== before) {
+        saveSavedMatchesList();
+      }
+    }
+
+    function saveCurrentMatchFor24h() {
+      pruneExpiredSavedMatches();
+      const now = Date.now();
+      const matchId = state.activeMatchId || uid();
+      const entry = {
+        id: matchId,
+        savedAt: now,
+        expiresAt: now + SAVED_MATCH_TTL_MS,
+        mode: state.mode,
+        customRules: cloneSafe(state.customRules),
+        playForMoney: state.playForMoney,
+        buyIn: state.buyIn,
+        players: cloneSafe(state.players),
+        rounds: cloneSafe(state.rounds),
+        matchTab: state.matchTab,
+        sheetMode: state.sheetMode,
+        compareA: state.compareA,
+        compareB: state.compareB,
+        splitCount: state.splitCount,
+        expandedPlayerIds: cloneSafe(state.expandedPlayerIds),
+        roundDraft: loadRoundDraft()
+      };
+
+      // Replace existing slot if same match ID, otherwise insert newest first
+      savedMatches = [entry, ...savedMatches.filter(m => m.id !== matchId)];
+      if (savedMatches.length > MAX_SAVED_MATCHES) {
+        savedMatches = savedMatches.slice(0, MAX_SAVED_MATCHES);
+      }
+      saveSavedMatchesList();
+    }
+
+    function deleteSavedMatchById(matchId) {
+      savedMatches = savedMatches.filter(m => m.id !== matchId);
+      saveSavedMatchesList();
+    }
+
+    function clearAllSavedMatches() {
+      savedMatches = [];
+      safeStorageRemove(SAVED_MATCHES_KEY);
+      safeStorageRemove(LEGACY_SAVED_MATCH_KEY);
+    }
+
+    function getMatchFingerprint() {
+      return `${state.mode}|${state.rounds.length}|${state.players.map(p => p.id).join(',')}`;
+    }
+
+    function loadRoundDraft() {
+      try {
+        const raw = localStorage.getItem(DRAFT_KEY);
+        if (!raw) return null;
+        const parsed = JSON.parse(raw);
+        return parsed && typeof parsed === 'object' ? parsed : null;
+      } catch (e) {
+        return null;
+      }
+    }
+
+    function saveRoundDraft(draftObj) {
+      safeStorageSet(DRAFT_KEY, JSON.stringify(draftObj));
+    }
+
+    function clearRoundDraft() {
+      safeStorageRemove(DRAFT_KEY);
+    }
+
+    function hasActiveNewRoundDraft() {
+      const d = loadRoundDraft();
+      if (!d || d.editIndex !== null || d.fingerprint !== getMatchFingerprint()) return false;
+      const hasWinner = Boolean(d.winnerId);
+      const hasAnyScore = d.draft && Object.values(d.draft).some(x => x && x.rawPoints !== '' && x.rawPoints !== null && x.rawPoints !== undefined);
+      return hasWinner || hasAnyScore;
     }
 
     function uid() {
@@ -383,6 +615,28 @@
     function formatRupees(num) {
       const rounded = Math.round((Number(num) || 0) * 100) / 100;
       return '₹' + (Number.isInteger(rounded) ? rounded.toLocaleString('en-IN') : rounded.toFixed(2));
+    }
+
+    function formatSavedTimestamp(ts) {
+      const d = new Date(Number(ts) || Date.now());
+      const now = new Date();
+      const timeStr = d.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
+      const isToday = d.toDateString() === now.toDateString();
+      if (isToday) return `Saved ${timeStr}`;
+      const yest = new Date(now);
+      yest.setDate(now.getDate() - 1);
+      if (d.toDateString() === yest.toDateString()) return `Saved Yesterday, ${timeStr}`;
+      const dateStr = d.toLocaleDateString([], { month: 'short', day: 'numeric' });
+      return `Saved ${dateStr}, ${timeStr}`;
+    }
+
+    function formatTimeRemaining(expiresAt) {
+      const ms = Math.max(0, Number(expiresAt) - Date.now());
+      const totalMins = Math.ceil(ms / 60000);
+      const hrs = Math.floor(totalMins / 60);
+      const mins = totalMins % 60;
+      if (hrs > 0) return `${hrs}h ${mins}m left`;
+      return `${Math.max(1, mins)}m left`;
     }
 
     function showToast(msg) {
@@ -415,8 +669,8 @@
     /* =========================================================================
        4. UNIFIED RULES ENGINE (7 GAMES | 250 POOL | CUSTOM)
        ========================================================================= */
-    function getActiveRules() {
-      if (state.mode === '7games') {
+    function getRulesForConfig(mode, customRules) {
+      if (mode === '7games') {
         return {
           title: '7 Games',
           format: 'fixed',
@@ -425,11 +679,11 @@
           allowDrops: false,
           firstDrop: 20,
           midDrop: 40,
-          fullCount: 80,
+          fullCount: 130,
           doubleFirstLast: true
         };
       }
-      if (state.mode === 'pool250') {
+      if (mode === 'pool250') {
         return {
           title: '250 Pool',
           format: 'pool',
@@ -438,25 +692,29 @@
           allowDrops: true,
           firstDrop: 20,
           midDrop: 40,
-          fullCount: 130,
+          fullCount: 80,
           doubleFirstLast: false
         };
       }
-      const c = state.customRules || DEFAULT_CUSTOM;
+      const c = customRules || DEFAULT_CUSTOM;
       const fmt = c.format || 'fixed';
-      const rounds = Math.max(1, Number(c.totalRounds) || 5);
-      const limit = Math.max(20, Number(c.poolLimit) || 201);
+      const rounds = Math.max(1, parseNonNeg(c.totalRounds, 5));
+      const limit = Math.max(20, parseNonNeg(c.poolLimit, 201));
       return {
         title: fmt === 'pool' ? `${limit} Pool` : fmt === 'fixed' ? `${rounds} Games` : 'Open Rummy',
         format: fmt,
         totalRounds: fmt === 'fixed' ? rounds : null,
         poolLimit: fmt === 'pool' ? limit : null,
         allowDrops: Boolean(c.allowDrops),
-        firstDrop: Math.max(0, Number(c.firstDrop) || 20),
-        midDrop: Math.max(0, Number(c.midDrop) || 40),
-        fullCount: Math.max(10, Number(c.fullCount) || 80),
+        firstDrop: parseNonNeg(c.firstDrop, 20),
+        midDrop: parseNonNeg(c.midDrop, 40),
+        fullCount: Math.max(10, parseNonNeg(c.fullCount, 80)),
         doubleFirstLast: fmt === 'fixed' && Boolean(c.doubleFirstLast)
       };
+    }
+
+    function getActiveRules() {
+      return getRulesForConfig(state.mode, state.customRules);
     }
 
     function isDoubledRound(roundNum) {
@@ -470,36 +728,57 @@
       return isDoubledRound(roundNum) ? r.fullCount * 2 : r.fullCount;
     }
 
-    function getTagLabel(tag, pts) {
+    function getReentryCutoff(rules) {
+      if (rules.format !== 'pool') return null;
+      // Standard Syndicate rule: re-entry requires enough room for at least 1 first drop
+      const cutoff = rules.allowDrops
+        ? rules.poolLimit - rules.firstDrop - 1
+        : rules.poolLimit - 2;
+      return Math.max(0, cutoff);
+    }
+
+    function isMatchComplete(stats) {
+      const r = stats.rules;
+      const finishedFixed = r.format === 'fixed' && state.rounds.length >= r.totalRounds;
+      const finishedPool = r.format === 'pool' && stats.activePlayers.length <= 1 && state.rounds.length > 0;
+      return finishedFixed || finishedPool;
+    }
+
+    function getTagLabel(tag) {
       if (tag === 'win') return 'Win';
       if (tag === 'drop') return 'Drop';
       if (tag === 'mid') return 'Mid';
       if (tag === 'full') return 'Full / Wrong';
-      return pts === 0 ? 'Win' : 'Pts';
+      return 'Pts';
     }
 
     /* =========================================================================
        5. DERIVED SCORING, RANKING & CATCH-UP ENGINE (RECOMPUTED FROM SCRATCH)
        ========================================================================= */
-    function computeStats() {
-      const rules = getActiveRules();
+    function computeStatsFor({ mode, customRules, players, rounds, playForMoney, buyIn }) {
+      const rules = getRulesForConfig(mode, customRules);
       const isPool = rules.format === 'pool';
+      const safePlayers = Array.isArray(players) ? players : [];
+      const safeRounds = Array.isArray(rounds) ? rounds : [];
+      const hasRounds = safeRounds.length > 0;
       const playerMap = {};
       const roundSnapshots = [];
+      let lastRoundHighestSurvivor = 0;
 
-      state.players.forEach(p => {
+      safePlayers.forEach(p => {
         playerMap[p.id] = {
           ...p,
           total: p.startingScore || 0,
           eliminated: false,
           eliminatedRound: null,
           reentryCount: 0,
+          buyInsPaid: 1,
           wins: 0,
           history: []
         };
       });
 
-      state.rounds.forEach((round, idx) => {
+      safeRounds.forEach((round, idx) => {
         const roundNum = idx + 1;
 
         let roundWinnerId = round.winnerId || null;
@@ -531,10 +810,15 @@
           }
         });
 
+        // Capture highest surviving score BEFORE re-entries so multi-bust players re-enter at the exact same fair score
+        const survivorsBeforeReentry = Object.values(playerMap)
+          .filter(p => !p.eliminated && p.joinedRound <= roundNum)
+          .map(p => p.total);
+        lastRoundHighestSurvivor = survivorsBeforeReentry.length > 0 ? Math.max(...survivorsBeforeReentry) : 0;
+
         Object.entries(round.reentries || {}).forEach(([pid, re]) => {
           const p = playerMap[pid];
           if (!p) return;
-          // Only apply re-entry if player was actually eliminated at this point
           if (isPool && p.eliminated) {
             p.total = re.toScore;
             p.eliminated = false;
@@ -570,6 +854,11 @@
 
       const list = Object.values(playerMap);
 
+      // Derive buyInsPaid dynamically so editing/deleting bust rounds never leaves phantom buy-ins
+      list.forEach(p => {
+        p.buyInsPaid = 1 + p.reentryCount;
+      });
+
       list.sort((a, b) => {
         if (isPool) {
           if (a.eliminated !== b.eliminated) return a.eliminated ? 1 : -1;
@@ -589,31 +878,85 @@
         }
       });
 
+      // Standard competition ranking (1, 1, 3 on ties) once Round 1 has started
+      list.forEach((p, idx) => {
+        if (!hasRounds) {
+          p.rank = idx + 1;
+          return;
+        }
+        if (idx === 0) {
+          p.rank = 1;
+        } else {
+          const prev = list[idx - 1];
+          const sameTier = p.eliminated === prev.eliminated &&
+            p.total === prev.total &&
+            (!p.eliminated || p.eliminatedRound === prev.eliminatedRound);
+          p.rank = sameTier ? prev.rank : idx + 1;
+        }
+      });
+
       const activePlayers = list.filter(p => !p.eliminated);
+      const activeScoreCounts = {};
+      activePlayers.forEach(p => {
+        activeScoreCounts[p.total] = (activeScoreCounts[p.total] || 0) + 1;
+      });
+
       const leaderScore = activePlayers.length > 0 ? Math.min(...activePlayers.map(p => p.total)) : 0;
-      const leaderCount = activePlayers.filter(p => p.total === leaderScore).length;
-      const totalBuyIns = state.players.reduce((sum, p) => sum + (p.buyInsPaid || 1), 0);
-      const totalPot = state.playForMoney ? totalBuyIns * (Number(state.buyIn) || 0) : 0;
+      const leaders = activePlayers.filter(p => p.total === leaderScore);
+      const leaderCount = leaders.length;
+      const secondScore = activePlayers.length >= 2 && leaderCount === 1 ? activePlayers[1].total : null;
+      const leadMargin = secondScore !== null ? (secondScore - leaderScore) : 0;
+
+      const highestActive = activePlayers.length > 0 ? Math.max(...activePlayers.map(p => p.total)) : 0;
+      const reentryBaseScore = hasRounds ? lastRoundHighestSurvivor : highestActive;
+      const reentryCutoff = getReentryCutoff(rules);
+      const reentryAllowed = isPool && activePlayers.length > 0 && reentryBaseScore <= reentryCutoff;
+
+      const totalBuyIns = list.reduce((sum, p) => sum + p.buyInsPaid, 0);
+      const totalPot = playForMoney ? totalBuyIns * (Number(buyIn) || 0) : 0;
 
       return {
         rules,
         ranked: list,
         activePlayers,
+        activeScoreCounts,
+        leaders,
         leaderScore,
         leaderCount,
+        secondScore,
+        leadMargin,
+        highestActive,
+        reentryBaseScore,
+        reentryCutoff,
+        reentryAllowed,
         roundSnapshots,
         totalBuyIns,
         totalPot,
-        currentRound: state.rounds.length + 1
+        currentRound: safeRounds.length + 1
       };
+    }
+
+    function computeStats() {
+      return computeStatsFor({
+        mode: state.mode,
+        customRules: state.customRules,
+        players: state.players,
+        rounds: state.rounds,
+        playForMoney: state.playForMoney,
+        buyIn: state.buyIn
+      });
     }
 
     function get2xHandTarget(diff) {
       return Math.floor(diff / 2) + 1;
     }
 
+    function get2xSafeHandMax(margin) {
+      return Math.floor((margin - 1) / 2);
+    }
+
     /* =========================================================================
-       6. SHARED FOOTER & DISCLAIMER
+       6. SHARED FOOTER & HOME NAVIGATION FLOW
        ========================================================================= */
     function renderFooter() {
       return `
@@ -639,10 +982,118 @@
       `;
     }
 
+    function exitToHome(saveForLater = false) {
+      if (saveForLater) {
+        saveCurrentMatchFor24h();
+      }
+      clearRoundDraft();
+      state.activeMatchId = null;
+      state.rounds = [];
+      state.players = [];
+      state.view = 'setup';
+      state.menuOpen = false;
+      saveMatchState();
+      window.scrollTo({ top: 0, behavior: 'instant' });
+      render();
+      if (saveForLater) {
+        showToast('Match saved on Home for 24 hours');
+      }
+    }
+
+    function openGoHomeConfirmDrawer() {
+      const stats = computeStats();
+      const finished = isMatchComplete(stats);
+
+      if (finished) {
+        openConfirmDrawer({
+          title: 'Return to Home?',
+          message: 'Close this match summary and go back to Home / Setup? Saved groups are kept.',
+          confirmLabel: 'Go Home',
+          danger: false,
+          onConfirm: () => exitToHome(false)
+        });
+        return;
+      }
+
+      openDrawerShell(`
+        <div class="p-5 space-y-4">
+          <div>
+            <h3 class="text-base font-extrabold text-main">Leave Unfinished Match?</h3>
+            <p class="text-xs text-muted mt-1 leading-relaxed">
+              Save this match on the Home screen to resume later (auto-deletes after 24 hours), or discard it now.
+            </p>
+          </div>
+          <div class="space-y-2">
+            <button type="button" id="home-save-24h-btn"
+              class="w-full py-3 rounded-xl bg-primary text-xs font-extrabold btn-press">
+              Save (24h) &amp; Go Home
+            </button>
+            <button type="button" id="home-discard-btn"
+              class="w-full py-3 rounded-xl bg-danger-soft text-xs font-extrabold btn-press">
+              Discard &amp; Go Home
+            </button>
+            <button type="button" id="home-cancel-btn"
+              class="w-full py-2.5 rounded-xl bg-subtle text-xs font-bold text-main btn-press">
+              Cancel
+            </button>
+          </div>
+        </div>
+      `);
+
+      document.getElementById('home-save-24h-btn').addEventListener('click', () => {
+        closeDrawer();
+        exitToHome(true);
+      });
+      document.getElementById('home-discard-btn').addEventListener('click', () => {
+        closeDrawer();
+        exitToHome(false);
+        showToast('Match discarded');
+      });
+      document.getElementById('home-cancel-btn').addEventListener('click', closeDrawer);
+    }
+
+    function resumeSavedMatch(matchId) {
+      pruneExpiredSavedMatches();
+      const target = savedMatches.find(m => m.id === matchId);
+      if (!target) {
+        showToast('Saved match has expired');
+        render();
+        return;
+      }
+      const sm = cloneSafe(target);
+      state.activeMatchId = sm.id || uid();
+      state.mode = sm.mode;
+      state.customRules = { ...DEFAULT_CUSTOM, ...(sm.customRules || {}) };
+      state.playForMoney = Boolean(sm.playForMoney);
+      state.buyIn = Number(sm.buyIn) || 0;
+      state.players = sm.players || [];
+      state.rounds = sm.rounds || [];
+      state.matchTab = sm.matchTab || 'leaderboard';
+      state.sheetMode = sm.sheetMode || 'scores';
+      state.compareA = sm.compareA || null;
+      state.compareB = sm.compareB || null;
+      state.splitCount = sm.splitCount || 1;
+      state.expandedPlayerIds = sm.expandedPlayerIds || {};
+      state.view = 'match';
+      state.menuOpen = false;
+
+      if (sm.roundDraft) {
+        saveRoundDraft(sm.roundDraft);
+      } else {
+        clearRoundDraft();
+      }
+      deleteSavedMatchById(matchId);
+      saveMatchState();
+      window.scrollTo({ top: 0, behavior: 'instant' });
+      render();
+      showToast('Match resumed!');
+    }
+
     /* =========================================================================
        7. MASTER RENDERER
        ========================================================================= */
     function render() {
+      pruneExpiredSavedMatches();
       const app = document.getElementById('app');
       if (state.view === 'setup') {
         app.innerHTML = renderSetupView();
@@ -661,11 +1112,141 @@
       app.querySelectorAll('[data-open-disclaimer]').forEach(btn => {
         btn.addEventListener('click', openDisclaimerDrawer);
       });
+      app.querySelectorAll('[data-go-home]').forEach(btn => {
+        btn.addEventListener('click', () => {
+          state.menuOpen = false;
+          openGoHomeConfirmDrawer();
+        });
+      });
     }
 
     /* =========================================================================
-       VIEW 1: SETUP SCREEN
+       VIEW 1: SETUP SCREEN (HOME) — MULTI-SAVED MATCHES
        ========================================================================= */
+    function renderSavedMatchesSection() {
+      if (!savedMatches || savedMatches.length === 0) return '';
+
+      return `
+        <section class="space-y-2.5 animate-fade-in">
+          <div class="flex items-center justify-between px-0.5">
+            <span class="text-[11px] font-bold uppercase tracking-wider text-muted">
+              Saved Matches (${savedMatches.length})
+            </span>
+            ${savedMatches.length > 1 ? `
+              <button type="button" id="clear-all-saved-btn" class="text-xs font-semibold text-faint hover:text-danger transition">
+                Clear All
+              </button>
+            ` : ''}
+          </div>
+
+          <div class="space-y-2.5">
+            ${savedMatches.map(sm => {
+              const smStats = computeStatsFor({
+                mode: sm.mode,
+                customRules: sm.customRules,
+                players: sm.players,
+                rounds: sm.rounds,
+                playForMoney: sm.playForMoney,
+                buyIn: sm.buyIn
+              });
+              const r = smStats.rules;
+              const isPool = r.format === 'pool';
+              const roundsCount = (sm.rounds || []).length;
+              const suitIcon = isPool ? '♥' : r.format === 'fixed' ? '♠' : '♦';
+              const suitClass = isPool || r.format === 'open' ? 'suit-red' : 'suit-black';
+
+              // Mode, Progress & Stakes Pill text
+              const progressPill = isPool
+                ? `R${roundsCount} · ${smStats.activePlayers.length} Active`
+                : r.format === 'fixed'
+                  ? `R${roundsCount}/${r.totalRounds}`
+                  : `R${roundsCount}`;
+
+              // Player Roster
+              const rosterNames = (sm.players || []).map(p => p.name);
+              const rosterPreview = rosterNames.slice(0, 5).join(', ') +
+                (rosterNames.length > 5 ? ` +${rosterNames.length - 5}` : '');
+
+              // Top Score Snapshot
+              let topSnapshotHtml = '';
+              if (roundsCount === 0) {
+                topSnapshotHtml = `<span class="text-muted">Not started yet · ${rosterNames.length} players</span>`;
+              } else if (smStats.leaderCount === 1 && smStats.leaders[0]) {
+                const l = smStats.leaders[0];
+                topSnapshotHtml = `
+                  <span class="text-muted">Leading:</span>
+                  <strong class="text-main font-bold">${escapeHtml(l.name)}</strong>
+                  <span class="font-extrabold text-gold tabular-nums">(${l.total} pts)</span>
+                `;
+              } else if (smStats.leaderCount > 1) {
+                const tiedNames = smStats.leaders.slice(0, 2).map(p => escapeHtml(p.name)).join(', ') +
+                  (smStats.leaderCount > 2 ? ` +${smStats.leaderCount - 2}` : '');
+                topSnapshotHtml = `
+                  <span class="text-tie-lead font-bold">Tied #1:</span>
+                  <strong class="text-main font-bold">${tiedNames}</strong>
+                  <span class="font-extrabold text-tie-lead tabular-nums">(${smStats.leaderScore} pts)</span>
+                `;
+              }
+
+              // Saved Timestamp & Auto-Delete Timer
+              const savedStamp = formatSavedTimestamp(sm.savedAt);
+              const timeLeft = formatTimeRemaining(sm.expiresAt);
+
+              return `
+                <div class="scroll-friendly card rounded-2xl p-3.5 border-2 space-y-2.5"
+                  style="border-color: var(--gold-border); background-color: var(--surface);">
+                  <!-- Row 1: Mode, Progress & Stakes Pills + Delete -->
+                  <div class="flex items-start justify-between gap-2">
+                    <div class="flex items-center gap-1.5 flex-wrap min-w-0">
+                      <span class="inline-flex items-center gap-1 text-[11px] font-extrabold px-2 py-0.5 rounded-full bg-subtle border border-app text-main">
+                        <span class="${suitClass}">${suitIcon}</span>
+                        <span>${escapeHtml(r.title)}</span>
+                      </span>
+                      <span class="text-[11px] font-bold px-2 py-0.5 rounded-full bg-primary-soft tabular-nums">
+                        ${progressPill}
+                      </span>
+                      ${sm.playForMoney && smStats.totalPot > 0 ? `
+                        <span class="text-[11px] font-extrabold px-2 py-0.5 rounded-full bg-gold-soft border tabular-nums">
+                          ${formatRupees(smStats.totalPot)} Pot
+                        </span>
+                      ` : ''}
+                    </div>
+                    <button type="button" data-delete-saved="${sm.id}" aria-label="Delete saved match"
+                      class="px-2.5 py-1 rounded-xl bg-danger-soft text-[11px] font-extrabold btn-press shrink-0">
+                      Delete
+                    </button>
+                  </div>
+
+                  <!-- Row 2: Player Roster + Top Score Snapshot -->
+                  <div class="space-y-1">
+                    <div class="text-xs font-semibold text-main leading-snug break-words">
+                      ${escapeHtml(rosterPreview)}
+                    </div>
+                    <div class="text-[11px] leading-snug flex items-center gap-1 flex-wrap">
+                      ${topSnapshotHtml}
+                    </div>
+                  </div>
+
+                  <!-- Row 3: Saved Timestamp & Auto-Delete Timer + Resume CTA -->
+                  <div class="pt-2 border-t border-app flex items-center justify-between gap-2">
+                    <div class="text-[11px] text-faint font-semibold tabular-nums min-w-0 truncate">
+                      <span>${escapeHtml(savedStamp)}</span>
+                      <span class="mx-1">·</span>
+                      <span class="text-gold font-bold">${escapeHtml(timeLeft)}</span>
+                    </div>
+                    <button type="button" data-resume-saved="${sm.id}"
+                      class="px-3.5 py-2 rounded-xl bg-primary text-xs font-extrabold btn-press shadow-sm shrink-0">
+                      Resume →
+                    </button>
+                  </div>
+                </div>
+              `;
+            }).join('')}
+          </div>
+        </section>
+      `;
+    }
+
     function renderSetupView() {
       const playerCount = state.setupPlayers.length;
       const effectiveBuyIn = getEffectiveBuyIn();
@@ -696,13 +1277,16 @@
         </header>
 
         <main class="flex-1 px-4 py-5 space-y-5 pb-32">
+          <!-- Saved Unfinished Matches (Auto-expire after 24h each) -->
+          ${renderSavedMatchesSection()}
+
           <!-- 1. Game Mode (3 Cards) -->
           <section class="space-y-3">
             <div class="text-[11px] font-bold uppercase tracking-wider text-muted px-0.5">Game Mode</div>
             <div class="grid grid-cols-3 gap-2.5">
               ${[
-                { id: '7games', suit: '♠', suitClass: 'suit-black', title: '7 Games', sub: 'No Drop · 2×' },
-                { id: 'pool250', suit: '♥', suitClass: 'suit-red', title: '250 Pool', sub: '20/40 · 130' },
+                { id: '7games', suit: '♠', suitClass: 'suit-black', title: '7 Games', sub: '130 · 2×' },
+                { id: 'pool250', suit: '♥', suitClass: 'suit-red', title: '250 Pool', sub: '20/40 · 80' },
                 { id: 'custom', suit: '♦', suitClass: 'suit-red', title: 'Custom', sub: 'Your rules' }
               ].map(m => {
                 const active = state.mode === m.id;
@@ -793,7 +1377,7 @@
                   <div class="flex items-center justify-between pt-1 border-t border-app">
                     <div>
                       <div class="text-xs font-bold text-main">Double 1st &amp; Last Round (2×)</div>
-                      <div class="text-[11px] text-muted">Full / Wrong also doubles on those rounds</div>
+                      <div class="text-[11px] text-muted">Enter raw hand pts — auto-doubled on save</div>
                     </div>
                     <button type="button" id="toggle-custom-2x" role="switch" aria-checked="${c.doubleFirstLast}"
                       class="relative w-11 h-6 rounded-full transition-colors shrink-0 ${c.doubleFirstLast ? 'bg-primary' : 'bg-subtle border border-strong'}">
@@ -942,7 +1526,6 @@
       if (labelEl) labelEl.textContent = `Total Pot (${playerCount} × ${formatRupees(effective)})`;
       if (totalEl) totalEl.textContent = formatRupees(playerCount * effective);
 
-      // Keep preset chip highlights synced in real time without losing input focus
       document.querySelectorAll('[data-quick-buyin]').forEach(btn => {
         const amt = Number(btn.dataset.quickBuyin);
         const isSelected = state.buyInPreset === amt;
@@ -954,6 +1537,41 @@
     }
 
     function bindSetupEvents() {
+      document.querySelectorAll('[data-resume-saved]').forEach(btn => {
+        btn.addEventListener('click', () => resumeSavedMatch(btn.dataset.resumeSaved));
+      });
+
+      document.querySelectorAll('[data-delete-saved]').forEach(btn => {
+        btn.addEventListener('click', () => {
+          const id = btn.dataset.deleteSaved;
+          openConfirmDrawer({
+            title: 'Delete Saved Match?',
+            message: 'This saved unfinished match will be permanently removed.',
+            confirmLabel: 'Delete',
+            danger: true,
+            onConfirm: () => {
+              deleteSavedMatchById(id);
+              render();
+              showToast('Saved match deleted');
+            }
+          });
+        });
+      });
+
+      document.getElementById('clear-all-saved-btn')?.addEventListener('click', () => {
+        openConfirmDrawer({
+          title: 'Clear All Saved Matches?',
+          message: `Remove all ${savedMatches.length} saved unfinished matches from Home? Saved groups are kept.`,
+          confirmLabel: 'Clear All',
+          danger: true,
+          onConfirm: () => {
+            clearAllSavedMatches();
+            render();
+            showToast('Cleared all saved matches');
+          }
+        });
+      });
+
       document.querySelectorAll('[data-select-mode]').forEach(btn => {
         btn.addEventListener('click', () => {
           state.mode = btn.dataset.selectMode;
@@ -970,23 +1588,23 @@
         });
       });
       document.getElementById('custom-rounds')?.addEventListener('input', e => {
-        state.customRules.totalRounds = Math.max(1, Number(e.target.value) || 1);
+        state.customRules.totalRounds = Math.max(1, parseNonNeg(e.target.value, 1));
         saveMatchState();
       });
       document.getElementById('custom-limit')?.addEventListener('input', e => {
-        state.customRules.poolLimit = Math.max(20, Number(e.target.value) || 20);
+        state.customRules.poolLimit = Math.max(20, parseNonNeg(e.target.value, 20));
         saveMatchState();
       });
       document.getElementById('custom-full')?.addEventListener('input', e => {
-        state.customRules.fullCount = Math.max(10, Number(e.target.value) || 10);
+        state.customRules.fullCount = Math.max(10, parseNonNeg(e.target.value, 10));
         saveMatchState();
       });
       document.getElementById('custom-drop1')?.addEventListener('input', e => {
-        state.customRules.firstDrop = Math.max(0, Number(e.target.value) || 0);
+        state.customRules.firstDrop = parseNonNeg(e.target.value, 0);
         saveMatchState();
       });
       document.getElementById('custom-drop2')?.addEventListener('input', e => {
-        state.customRules.midDrop = Math.max(0, Number(e.target.value) || 0);
+        state.customRules.midDrop = parseNonNeg(e.target.value, 0);
         saveMatchState();
       });
       document.getElementById('toggle-custom-drops')?.addEventListener('click', () => {
@@ -1056,7 +1674,6 @@
         render();
       });
 
-      // Preset Chips: Case 1 (select -> show in input), Case 2 (tap again -> deselect & 0), Case 4 (override custom)
       document.querySelectorAll('[data-quick-buyin]').forEach(btn => {
         btn.addEventListener('click', () => {
           const amt = Number(btn.dataset.quickBuyin);
@@ -1076,7 +1693,6 @@
         });
       });
 
-      // Custom Input: Case 3 (typing any amount deselects any preset & updates pot formula + total live)
       const customInput = document.getElementById('buyin-custom-input');
       if (customInput) {
         customInput.addEventListener('input', () => {
@@ -1101,18 +1717,20 @@
           showToast('Select or enter a buy-in amount, or turn off Play for Money');
           return;
         }
+        // Keep existing saved matches intact so players can pause & switch between tables
         startFreshMatch();
       });
     }
 
     function startFreshMatch() {
+      clearRoundDraft();
+      state.activeMatchId = uid();
       state.buyIn = state.playForMoney ? getEffectiveBuyIn() : 0;
       state.players = state.setupPlayers.map(name => ({
         id: uid(),
         name: name.trim(),
         joinedRound: 1,
-        startingScore: 0,
-        buyInsPaid: 1
+        startingScore: 0
       }));
       state.rounds = [];
       state.matchTab = 'leaderboard';
@@ -1136,10 +1754,8 @@
       const isPool = r.format === 'pool';
       const isFixed = r.format === 'fixed';
       const nextRound = stats.currentRound;
-
-      const matchFinishedFixed = isFixed && state.rounds.length >= r.totalRounds;
-      const matchFinishedPool = isPool && stats.activePlayers.length <= 1 && state.rounds.length > 0;
-      const isComplete = matchFinishedFixed || matchFinishedPool;
+      const isComplete = isMatchComplete(stats);
+      const hasDraft = !isComplete && hasActiveNewRoundDraft();
 
       const displayRound = isFixed ? Math.min(nextRound, r.totalRounds) : nextRound;
       const headerSubtitle = isPool
@@ -1166,12 +1782,13 @@
               <p class="text-[11px] font-semibold text-muted tabular-nums">${headerSubtitle}</p>
             </div>
 
-            <div class="flex items-center gap-2 shrink-0">
+            <div class="flex items-center gap-1.5 shrink-0">
               ${state.playForMoney ? `
                 <div class="px-2.5 py-1 rounded-xl bg-gold-soft border text-xs font-extrabold tabular-nums">
                   ${formatRupees(stats.totalPot)}
                 </div>
               ` : ''}
+              ${renderHomeIconBtn()}
               ${renderThemeToggleBtn()}
               <div class="relative">
                 <button type="button" id="header-menu-btn" aria-label="Match options"
@@ -1248,7 +1865,7 @@
           ` : `
             <button type="button" id="enter-round-btn"
               class="pointer-events-auto w-full py-3.5 rounded-2xl bg-primary font-extrabold text-sm shadow-md btn-press flex items-center justify-center gap-2">
-              <span>+ Add Round ${nextRound}</span>
+              <span>${hasDraft ? `Resume Round ${nextRound} Draft` : `+ Add Round ${nextRound}`}</span>
               ${isDoubledRound(nextRound) ? '<span class="text-[10px] px-1.5 py-0.5 rounded bg-black/20">2×</span>' : ''}
             </button>
           `}
@@ -1266,15 +1883,17 @@
         ${isFinal2xNext ? `
           <div class="rounded-xl px-3.5 py-2.5 bg-gold-soft border text-xs font-bold flex items-center gap-2">
             <span>⚡</span>
-            <span>Final Round (2×) — Hand points count double</span>
+            <span>Final Round (2×) — Enter raw hand points, auto-doubled on save</span>
           </div>
         ` : ''}
 
         <div class="space-y-2.5">
-          ${stats.ranked.map((p, idx) => {
-            const rank = idx + 1;
+          ${stats.ranked.map(p => {
             const diff = p.total - stats.leaderScore;
+            const isTied = hasRounds && !p.eliminated && (stats.activeScoreCounts[p.total] || 0) > 1;
             const isLeader = hasRounds && !p.eliminated && diff === 0;
+            const isSoloLeader = isLeader && !isTied;
+            const isTiedLeader = isLeader && isTied;
 
             const remaining = isPool ? Math.max(0, r.poolLimit - p.total) : 0;
             const pct = isPool ? Math.min(100, Math.round((p.total / r.poolLimit) * 100)) : 0;
@@ -1284,13 +1903,45 @@
                 ? 'var(--amber)'
                 : 'var(--primary)';
 
+            // Rank badge style (neutral before Round 1 so alphabetical #1 is never highlighted early)
+            let rankBadgeClass = 'bg-subtle text-muted';
+            if (hasRounds && !p.eliminated) {
+              if (isSoloLeader) rankBadgeClass = 'bg-gold-soft border';
+              else if (isTiedLeader) rankBadgeClass = 'bg-tie-lead border';
+              else if (isTied) rankBadgeClass = 'bg-tie-other border';
+            }
+
+            // Bottom margin / catch-up line (respects MIN_LOSER_POINTS = 2)
             let gapLine = '';
-            if (hasRounds && !p.eliminated && diff > 0) {
-              if (isFinal2xNext) {
-                const handPts = get2xHandTarget(diff);
-                gapLine = `<span class="text-muted">+${diff} gap</span> <span class="text-faint">·</span> <span class="font-extrabold text-gold">2× Final: Need ${handPts}+ hand pts</span>`;
-              } else {
-                gapLine = `<span class="text-muted">+${diff} behind #1</span> <span class="text-faint">·</span> <span class="font-bold text-main">Catch ${diff + 1}+</span>`;
+            if (hasRounds && !p.eliminated && stats.activePlayers.length >= 2) {
+              if (isSoloLeader) {
+                const margin = stats.leadMargin;
+                if (isFinal2xNext) {
+                  const safe2x = get2xSafeHandMax(margin);
+                  if (safe2x >= MIN_LOSER_POINTS) {
+                    gapLine = `<span class="text-muted">Ahead of #2 by ${margin}</span> <span class="text-faint">·</span> <span class="font-extrabold text-gold">2× Final: Keep ≤ ${safe2x} hand pts to stay #1</span>`;
+                  } else {
+                    gapLine = `<span class="text-muted">Ahead of #2 by ${margin}</span> <span class="text-faint">·</span> <span class="font-extrabold text-gold">2× Final: Win (0) to stay #1</span>`;
+                  }
+                } else {
+                  const safePts = margin - 1;
+                  if (safePts >= MIN_LOSER_POINTS) {
+                    gapLine = `<span class="text-muted">Ahead of #2 by ${margin}</span> <span class="text-faint">·</span> <span class="font-bold text-primary">Keep ≤ ${safePts} pts to stay #1</span>`;
+                  } else {
+                    gapLine = `<span class="text-muted">Ahead of #2 by ${margin}</span> <span class="text-faint">·</span> <span class="font-bold text-primary">Win (0) to stay #1</span>`;
+                  }
+                }
+              } else if (isTiedLeader) {
+                gapLine = isFinal2xNext
+                  ? `<span class="font-bold text-tie-lead">Tied for #1</span> <span class="text-faint">·</span> <span class="font-extrabold text-gold">2× Final: Beat co-leader to win</span>`
+                  : `<span class="font-bold text-tie-lead">Tied for #1</span> <span class="text-faint">·</span> <span class="font-bold text-main">Outscore co-leader to take #1</span>`;
+              } else if (diff > 0) {
+                if (isFinal2xNext) {
+                  const handPts = get2xHandTarget(diff);
+                  gapLine = `<span class="text-muted">+${diff} gap</span> <span class="text-faint">·</span> <span class="font-extrabold text-gold">2× Final: Need ${handPts}+ hand pts</span>`;
+                } else {
+                  gapLine = `<span class="text-muted">+${diff} behind #1</span> <span class="text-faint">·</span> <span class="font-bold text-main">Catch ${diff + 1}+</span>`;
+                }
               }
             }
 
@@ -1299,15 +1950,18 @@
                 class="scroll-friendly card rounded-2xl p-3.5 cursor-pointer btn-press transition ${p.eliminated ? 'opacity-65' : ''}">
                 <div class="flex items-center justify-between gap-3">
                   <div class="flex items-center gap-3 min-w-0">
-                    <div class="w-8 h-8 rounded-xl flex items-center justify-center text-xs font-extrabold tabular-nums shrink-0 ${
-                      rank === 1 && !p.eliminated ? 'bg-gold-soft border' : 'bg-subtle text-muted'
-                    }">
-                      #${rank}
+                    <div class="w-8 h-8 rounded-xl flex items-center justify-center text-xs font-extrabold tabular-nums shrink-0 ${rankBadgeClass}">
+                      #${p.rank}
                     </div>
                     <div class="min-w-0">
                       <div class="flex items-center gap-1.5 flex-wrap">
                         <span class="font-bold text-sm text-main truncate">${escapeHtml(p.name)}</span>
-                        ${isLeader ? `<span class="text-[10px] font-extrabold px-2 py-0.5 rounded-full bg-gold-soft border">Leading</span>` : ''}
+                        ${isSoloLeader ? `<span class="text-[10px] font-extrabold px-2 py-0.5 rounded-full bg-gold-soft border">Leading</span>` : ''}
+                        ${isTiedLeader ? `
+                          <span class="text-[10px] font-extrabold px-2 py-0.5 rounded-full bg-tie-lead border">Leading</span>
+                          <span class="text-[10px] font-extrabold px-2 py-0.5 rounded-full bg-tie-lead border">Tied</span>
+                        ` : ''}
+                        ${!isLeader && isTied ? `<span class="text-[10px] font-extrabold px-2 py-0.5 rounded-full bg-tie-other border">Tied</span>` : ''}
                         ${p.eliminated ? `<span class="text-[10px] font-extrabold px-1.5 py-0.5 rounded bg-danger-soft">OUT</span>` : ''}
                         ${p.reentryCount > 0 ? `<span class="text-[10px] font-bold px-1.5 py-0.5 rounded bg-subtle text-muted">RE ×${p.reentryCount}</span>` : ''}
                       </div>
@@ -1318,12 +1972,17 @@
                   </div>
 
                   <div class="flex items-center gap-2.5 shrink-0">
-                    ${isPool && p.eliminated ? `
+                    ${isPool && p.eliminated ? (stats.reentryAllowed ? `
                       <button type="button" data-reenter-player="${p.id}"
                         class="px-3 py-1.5 rounded-xl text-xs font-bold bg-primary-soft btn-press">
                         Re-enter
                       </button>
-                    ` : ''}
+                    ` : `
+                      <span class="px-2.5 py-1 rounded-xl text-[10px] font-bold bg-subtle text-faint border border-app"
+                        title="Re-entry closes once highest surviving score passes ${stats.reentryCutoff}">
+                        Locked
+                      </span>
+                    `) : ''}
                     <div class="text-right">
                       <div class="text-xl font-extrabold tabular-nums leading-none ${p.eliminated ? 'text-danger' : 'text-main'}">
                         ${p.total}
@@ -1499,8 +2158,8 @@
           <div class="card rounded-2xl p-3 flex items-center gap-2">
             <select id="compare-select-a" aria-label="Player A"
               class="flex-1 min-w-0 bg-subtle border border-app rounded-xl px-2.5 py-2.5 text-xs font-bold text-main focus:outline-none focus:border-[var(--primary)]">
-              ${poolList.map((p, i) => `
-                <option value="${p.id}" ${p.id === idA ? 'selected' : ''}>#${i + 1} ${escapeHtml(p.name)} (${p.total})</option>
+              ${poolList.map(p => `
+                <option value="${p.id}" ${p.id === idA ? 'selected' : ''}>#${p.rank} ${escapeHtml(p.name)} (${p.total})</option>
               `).join('')}
             </select>
 
@@ -1511,8 +2170,8 @@
 
             <select id="compare-select-b" aria-label="Player B"
               class="flex-1 min-w-0 bg-subtle border border-app rounded-xl px-2.5 py-2.5 text-xs font-bold text-main focus:outline-none focus:border-[var(--primary)]">
-              ${poolList.map((p, i) => `
-                <option value="${p.id}" ${p.id === idB ? 'selected' : ''}>#${i + 1} ${escapeHtml(p.name)} (${p.total})</option>
+              ${poolList.map(p => `
+                <option value="${p.id}" ${p.id === idB ? 'selected' : ''}>#${p.rank} ${escapeHtml(p.name)} (${p.total})</option>
               `).join('')}
             </select>
           </div>
@@ -1642,14 +2301,7 @@
             message: 'Current match scores will be cleared and you will return to Setup. Saved groups are kept.',
             confirmLabel: 'New Match',
             danger: true,
-            onConfirm: () => {
-              state.rounds = [];
-              state.players = [];
-              state.view = 'setup';
-              saveMatchState();
-              window.scrollTo({ top: 0, behavior: 'instant' });
-              render();
-            }
+            onConfirm: () => exitToHome(false)
           });
         });
       }
@@ -1729,19 +2381,16 @@
       const target = stats.ranked.find(p => p.id === pid);
       if (!target || !target.eliminated || state.rounds.length === 0) return;
 
-      const highestActive = stats.activePlayers.length > 0
-        ? Math.max(...stats.activePlayers.map(p => p.total))
-        : 0;
-      const newScore = highestActive + 1;
+      if (!stats.reentryAllowed) {
+        showToast(`Re-entry closed (highest surviving score exceeds ${stats.reentryCutoff})`);
+        return;
+      }
 
+      // Base re-entry on highest surviving score of the round so multi-bust players enter fairly at the same score
+      const newScore = stats.reentryBaseScore + 1;
       const lastRound = state.rounds[state.rounds.length - 1];
       if (!lastRound.reentries) lastRound.reentries = {};
       lastRound.reentries[pid] = { fromScore: target.total, toScore: newScore };
-
-      const rawPlayer = state.players.find(p => p.id === pid);
-      if (rawPlayer && state.playForMoney) {
-        rawPlayer.buyInsPaid = (rawPlayer.buyInsPaid || 1) + 1;
-      }
 
       saveMatchState();
       render();
@@ -1751,8 +2400,43 @@
     /* =========================================================================
        VIEW 3: MATCH SUMMARY SCREEN (SMOOTH NATIVE SCROLL FROM ANYWHERE)
        ========================================================================= */
+    function renderPodiumSlot(player, medal, isCenter, hasRounds, stats) {
+      if (!player) {
+        return `
+          <div class="${isCenter ? 'p-3.5' : 'p-3'} rounded-2xl bg-subtle border border-app">
+            <div class="${isCenter ? 'text-2xl' : 'text-xl'} leading-none mb-1.5">${medal}</div>
+            <div class="text-xs font-bold text-main truncate">—</div>
+          </div>
+        `;
+      }
+      const isTied = hasRounds && !player.eliminated && (stats.activeScoreCounts[player.total] || 0) > 1;
+      const isLeadTie = isTied && player.total === stats.leaderScore;
+      const cardClass = isCenter
+        ? (isLeadTie ? 'p-3.5 rounded-2xl bg-tie-lead border shadow-sm' : 'p-3.5 rounded-2xl bg-gold-soft border shadow-sm')
+        : (isLeadTie ? 'p-3 rounded-2xl bg-tie-lead border' : 'p-3 rounded-2xl bg-subtle border border-app');
+      const scoreClass = isCenter
+        ? (isLeadTie ? 'text-base font-extrabold text-tie-lead' : 'text-base font-extrabold text-gold')
+        : (isLeadTie ? 'text-sm font-extrabold text-tie-lead' : 'text-sm font-extrabold text-muted');
+
+      return `
+        <div class="${cardClass}">
+          <div class="${isCenter ? 'text-2xl' : 'text-xl'} leading-none mb-1.5">${medal}</div>
+          <div class="${isCenter ? 'text-sm font-extrabold' : 'text-xs font-bold'} text-main truncate">${escapeHtml(player.name)}</div>
+          <div class="${scoreClass} tabular-nums mt-0.5">${player.total} pts</div>
+          ${isTied ? `
+            <div class="mt-1.5">
+              <span class="inline-block text-[9px] font-extrabold px-1.5 py-0.5 rounded-full border ${isLeadTie ? 'bg-tie-lead' : 'bg-tie-other'}">
+                Tied #${player.rank}
+              </span>
+            </div>
+          ` : ''}
+        </div>
+      `;
+    }
+
     function renderSummaryView() {
       const stats = computeStats();
+      const hasRounds = state.rounds.length > 0;
       const top3 = stats.ranked.slice(0, 3);
       const maxSplit = Math.min(3, stats.ranked.length);
       const splitCount = Math.min(state.splitCount || 1, maxSplit);
@@ -1765,13 +2449,16 @@
         cutoffPlayer.total === nextPlayer.total && cutoffPlayer.eliminated === nextPlayer.eliminated;
 
       return `
-        <header class="sticky top-0 z-20 bg-app/95 backdrop-blur-md border-b border-app px-4 py-3 flex items-center justify-between">
+        <header class="sticky top-0 z-20 bg-app/95 backdrop-blur-md border-b border-app px-4 py-3 flex items-center justify-between gap-2">
           <button type="button" id="summary-back-btn"
-            class="px-3 py-1.5 rounded-xl bg-subtle border border-app text-xs font-bold text-main btn-press">
+            class="px-3 py-1.5 rounded-xl bg-subtle border border-app text-xs font-bold text-main btn-press shrink-0">
             ← Match
           </button>
-          <span class="text-sm font-extrabold text-main">Match Summary</span>
-          ${renderThemeToggleBtn()}
+          <span class="text-sm font-extrabold text-main truncate">Match Summary</span>
+          <div class="flex items-center gap-1.5 shrink-0">
+            ${renderHomeIconBtn()}
+            ${renderThemeToggleBtn()}
+          </div>
         </header>
 
         <main class="flex-1 px-4 py-5 pb-12 space-y-5">
@@ -1781,23 +2468,9 @@
             </div>
 
             <div class="grid grid-cols-3 gap-2 items-end pt-1">
-              <div class="p-3 rounded-2xl bg-subtle border border-app">
-                <div class="text-xl leading-none mb-1.5">🥈</div>
-                <div class="text-xs font-bold text-main truncate">${top3[1] ? escapeHtml(top3[1].name) : '—'}</div>
-                <div class="text-sm font-extrabold text-muted tabular-nums mt-0.5">${top3[1] ? `${top3[1].total} pts` : ''}</div>
-              </div>
-
-              <div class="p-3.5 rounded-2xl bg-gold-soft border shadow-sm">
-                <div class="text-2xl leading-none mb-1.5">🥇</div>
-                <div class="text-sm font-extrabold text-main truncate">${top3[0] ? escapeHtml(top3[0].name) : '—'}</div>
-                <div class="text-base font-extrabold text-gold tabular-nums mt-0.5">${top3[0] ? `${top3[0].total} pts` : ''}</div>
-              </div>
-
-              <div class="p-3 rounded-2xl bg-subtle border border-app">
-                <div class="text-xl leading-none mb-1.5">🥉</div>
-                <div class="text-xs font-bold text-main truncate">${top3[2] ? escapeHtml(top3[2].name) : '—'}</div>
-                <div class="text-sm font-extrabold text-muted tabular-nums mt-0.5">${top3[2] ? `${top3[2].total} pts` : ''}</div>
-              </div>
+              ${renderPodiumSlot(top3[1], '🥈', false, hasRounds, stats)}
+              ${renderPodiumSlot(top3[0], '🥇', true, hasRounds, stats)}
+              ${renderPodiumSlot(top3[2], '🥉', false, hasRounds, stats)}
             </div>
           </section>
 
@@ -1851,15 +2524,19 @@
             <div class="text-[11px] font-bold uppercase tracking-wider text-muted px-1">
               Full Standings (Tap to expand track)
             </div>
-            ${stats.ranked.map((p, idx) => {
+            ${stats.ranked.map(p => {
               const expanded = Boolean(state.expandedPlayerIds[p.id]);
+              const isTied = hasRounds && !p.eliminated && (stats.activeScoreCounts[p.total] || 0) > 1;
+              const isLeader = hasRounds && !p.eliminated && p.total === stats.leaderScore;
               return `
                 <div class="scroll-friendly card rounded-2xl overflow-hidden">
                   <button type="button" data-toggle-expand="${p.id}"
                     class="scroll-friendly w-full p-3.5 flex items-center justify-between gap-3 text-left hover:bg-subtle/60 transition">
-                    <div class="flex items-center gap-2.5 min-w-0">
-                      <span class="w-6 text-xs font-extrabold text-muted tabular-nums">#${idx + 1}</span>
+                    <div class="flex items-center gap-2 min-w-0 flex-wrap">
+                      <span class="w-6 text-xs font-extrabold text-muted tabular-nums">#${p.rank}</span>
                       <span class="text-sm font-bold text-main truncate">${escapeHtml(p.name)}</span>
+                      ${isLeader && isTied ? `<span class="text-[10px] font-extrabold px-1.5 py-0.5 rounded-full bg-tie-lead border">Tied</span>` : ''}
+                      ${!isLeader && isTied ? `<span class="text-[10px] font-extrabold px-1.5 py-0.5 rounded-full bg-tie-other border">Tied</span>` : ''}
                       ${p.eliminated ? `<span class="text-[10px] font-extrabold px-1.5 py-0.5 rounded bg-danger-soft">OUT</span>` : ''}
                     </div>
                     <div class="flex items-center gap-2.5 shrink-0">
@@ -1878,21 +2555,26 @@
             }).join('')}
           </section>
 
+          <!-- Summary Actions: 1. Rematch (Same Players) -> 2. Home / Setup -> 3. Copy WhatsApp Summary -->
           <section class="space-y-2.5 pt-2">
-            <button type="button" id="copy-whatsapp-btn"
-              class="scroll-friendly w-full py-3.5 rounded-2xl bg-primary font-extrabold text-sm shadow-md btn-press">
-              Copy WhatsApp Summary
-            </button>
             <div class="grid grid-cols-2 gap-2.5">
               <button type="button" id="rematch-btn"
-                class="scroll-friendly py-3 rounded-2xl card text-xs font-extrabold text-main btn-press">
-                New Match (Same Players)
+                class="scroll-friendly py-3.5 px-3 rounded-2xl bg-primary text-xs font-extrabold btn-press shadow-sm">
+                Rematch (Same Players)
               </button>
-              <button type="button" id="new-setup-btn"
-                class="scroll-friendly py-3 rounded-2xl bg-subtle border border-app text-xs font-extrabold text-muted btn-press">
-                New Setup
+              <button type="button" id="home-setup-btn"
+                class="scroll-friendly py-3.5 px-3 rounded-2xl card text-xs font-extrabold text-main btn-press flex items-center justify-center gap-1.5">
+                <svg class="w-3.5 h-3.5 shrink-0" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2.2">
+                  <path stroke-linecap="round" stroke-linejoin="round" d="M3 10.5L12 3l9 7.5" />
+                  <path stroke-linecap="round" stroke-linejoin="round" d="M5 9.5V20a1 1 0 001 1h4.5v-6h3v6H18a1 1 0 001-1V9.5" />
+                </svg>
+                <span>Home / Setup</span>
               </button>
             </div>
+            <button type="button" id="copy-whatsapp-btn"
+              class="scroll-friendly w-full py-3.5 rounded-2xl bg-subtle border border-app text-sm font-extrabold text-main btn-press">
+              Copy WhatsApp Summary
+            </button>
           </section>
 
           ${renderFooter()}
@@ -1920,7 +2602,7 @@
                 <div class="flex items-center gap-2">
                   <span class="font-bold text-muted w-7">R${item.roundNum}</span>
                   <span class="px-1.5 py-0.5 rounded text-[10px] font-bold ${item.isWinner ? 'bg-primary-soft' : 'bg-subtle text-muted'}">
-                    ${item.isWinner ? '👑 Win' : getTagLabel(item.tag, item.points)}
+                    ${item.isWinner ? '👑 Win' : getTagLabel(item.tag)}
                   </span>
                 </div>
                 <div class="flex items-center gap-3">
@@ -1959,25 +2641,19 @@
         });
       });
 
-      document.getElementById('copy-whatsapp-btn').addEventListener('click', () => {
-        const ok = copyTextToClipboard(buildWhatsAppSummary());
-        showToast(ok ? 'Summary copied for WhatsApp!' : 'Could not copy summary');
-      });
-
       document.getElementById('rematch-btn').addEventListener('click', () => {
         state.setupPlayers = state.players.map(p => p.name);
         startFreshMatch();
         showToast('New match started!');
       });
 
-      document.getElementById('new-setup-btn').addEventListener('click', () => {
-        state.setupPlayers = state.players.map(p => p.name);
-        state.rounds = [];
-        state.players = [];
-        state.view = 'setup';
-        saveMatchState();
-        window.scrollTo({ top: 0, behavior: 'instant' });
-        render();
+      document.getElementById('home-setup-btn').addEventListener('click', () => {
+        openGoHomeConfirmDrawer();
+      });
+
+      document.getElementById('copy-whatsapp-btn').addEventListener('click', () => {
+        const ok = copyTextToClipboard(buildWhatsAppSummary());
+        showToast(ok ? 'Summary copied for WhatsApp!' : 'Could not copy summary');
       });
     }
 
@@ -1991,7 +2667,7 @@
       const medals = ['🥇', '🥈', '🥉'];
       lines.push('*Standings:*');
       stats.ranked.forEach((p, idx) => {
-        const prefix = medals[idx] || `${idx + 1}.`;
+        const prefix = medals[idx] || `${p.rank}.`;
         lines.push(`${prefix} ${p.name}: ${p.total} pts${p.eliminated ? ' (Out)' : ''}`);
       });
 
@@ -2009,7 +2685,7 @@
     }
 
     /* =========================================================================
-       8. SINGLE BOTTOM-SHEET DRAWERS (CLEAN BODY SCROLL LOCK & RESTORE)
+       8. SINGLE BOTTOM-SHEET DRAWERS (IN-PLACE UPDATES — ZERO BOUNCE/FLICKER)
        ========================================================================= */
     function closeDrawer() {
       const root = document.getElementById('drawer-root');
@@ -2020,12 +2696,23 @@
 
     function openDrawerShell(contentHtml) {
       const root = document.getElementById('drawer-root');
+      const existingPanel = document.getElementById('drawer-panel');
+
+      // Update panel contents in place so clicking chips/toggles never replays slide-up animation
+      if (existingPanel && !root.classList.contains('hidden')) {
+        const prevScroll = existingPanel.querySelector('.drawer-scroll')?.scrollTop || 0;
+        existingPanel.innerHTML = contentHtml;
+        const nextScroll = existingPanel.querySelector('.drawer-scroll');
+        if (nextScroll) nextScroll.scrollTop = prevScroll;
+        return;
+      }
+
       root.classList.remove('hidden');
       document.body.style.overflow = 'hidden';
       root.innerHTML = `
         <div id="drawer-backdrop" class="fixed inset-0 flex items-end sm:items-center justify-center animate-fade-in"
           style="background-color: var(--backdrop);">
-          <div class="bg-surface w-full max-w-lg rounded-t-3xl sm:rounded-3xl max-h-[88vh] flex flex-col border-t sm:border border-app shadow-2xl animate-slide-up overflow-hidden">
+          <div id="drawer-panel" class="bg-surface w-full max-w-lg rounded-t-3xl sm:rounded-3xl max-h-[88vh] flex flex-col border-t sm:border border-app shadow-2xl animate-slide-up overflow-hidden">
             ${contentHtml}
           </div>
         </div>
@@ -2044,13 +2731,17 @@
       }
     });
 
-    /* --- Drawer A: Add / Edit Round --- */
+    /* --- Drawer A: Add / Edit Round (With Unsaved Draft Persistence & 2-Tap Delete) --- */
     function openRoundEntryDrawer(editIndex = null) {
       const isEdit = editIndex !== null;
       const rules = getActiveRules();
       const roundNum = isEdit ? editIndex + 1 : state.rounds.length + 1;
-      const fullVal = getFullCountForRound(roundNum);
+      const doubled = isDoubledRound(roundNum);
+      const mult = doubled ? 2 : 1;
+      const rawMax = rules.fullCount;
+      const maxSaved = rawMax * mult;
       const stats = computeStats();
+      const fingerprint = getMatchFingerprint();
 
       let targetPlayers;
       if (isEdit) {
@@ -2062,29 +2753,66 @@
 
       let winnerId = isEdit ? (state.rounds[editIndex].winnerId || null) : null;
       let errorMsg = '';
+      let confirmDelete = false;
+      let restoredDraft = false;
       const draft = {};
 
       targetPlayers.forEach(p => {
         if (isEdit && state.rounds[editIndex].scores[p.id]) {
           const existing = state.rounds[editIndex].scores[p.id];
-          draft[p.id] = { ...existing };
-          if (!winnerId && (existing.tag === 'win' || Number(existing.points) === 0)) {
-            winnerId = p.id;
-          }
+          const isExistingWin = existing.tag === 'win' || (!winnerId && Number(existing.points) === 0);
+          if (isExistingWin && !winnerId) winnerId = p.id;
+          const storedRaw = existing.rawPoints !== undefined && existing.rawPoints !== null
+            ? existing.rawPoints
+            : (doubled ? Math.round((Number(existing.points) || 0) / 2) : (Number(existing.points) || 0));
+          draft[p.id] = { rawPoints: p.id === winnerId ? 0 : storedRaw, tag: existing.tag || 'custom' };
         } else {
-          draft[p.id] = { points: '', tag: 'custom' };
+          draft[p.id] = { rawPoints: '', tag: 'custom' };
         }
       });
+
+      // Restore any unsaved draft matching this exact round and match state
+      const savedDraft = loadRoundDraft();
+      if (savedDraft && savedDraft.editIndex === editIndex && savedDraft.fingerprint === fingerprint && savedDraft.draft) {
+        const validIds = new Set(targetPlayers.map(p => p.id));
+        if (savedDraft.winnerId && validIds.has(savedDraft.winnerId)) {
+          winnerId = savedDraft.winnerId;
+          restoredDraft = true;
+        }
+        targetPlayers.forEach(p => {
+          if (savedDraft.draft[p.id]) {
+            draft[p.id] = { ...savedDraft.draft[p.id] };
+            if (draft[p.id].rawPoints !== '' && draft[p.id].rawPoints !== null && draft[p.id].rawPoints !== undefined) {
+              restoredDraft = true;
+            }
+          }
+        });
+      }
+
+      function persistDraft() {
+        saveRoundDraft({
+          editIndex,
+          roundNum,
+          fingerprint,
+          winnerId,
+          draft: cloneSafe(draft)
+        });
+      }
 
       function renderDrawer() {
         openDrawerShell(`
           <div class="px-5 py-4 border-b border-app flex items-center justify-between shrink-0">
             <div>
-              <div class="flex items-center gap-2">
+              <div class="flex items-center gap-2 flex-wrap">
                 <h3 class="text-base font-extrabold text-main">${isEdit ? 'Edit' : 'Add'} Round ${roundNum}</h3>
-                ${isDoubledRound(roundNum) ? `<span class="text-[10px] font-extrabold px-2 py-0.5 rounded bg-gold-soft border">2× Round</span>` : ''}
+                ${doubled ? `<span class="text-[10px] font-extrabold px-2 py-0.5 rounded bg-gold-soft border">2× Auto-Double</span>` : ''}
+                ${restoredDraft ? `<span class="text-[10px] font-bold px-2 py-0.5 rounded bg-primary-soft">Draft Restored</span>` : ''}
               </div>
-              <p class="text-[11px] text-muted mt-0.5">Select 1 winner (0) · Max ${fullVal} pts</p>
+              <p class="text-[11px] text-muted mt-0.5">
+                ${doubled
+                  ? `Enter raw hand pts (${MIN_LOSER_POINTS}–${rawMax}) · Saved as 2× (max ${maxSaved})`
+                  : `Select 1 winner (0) · Others ${MIN_LOSER_POINTS}–${rawMax} pts`}
+              </p>
             </div>
             <button type="button" id="close-drawer-btn" class="w-8 h-8 rounded-full bg-subtle text-muted font-bold">✕</button>
           </div>
@@ -2100,6 +2828,9 @@
             ${targetPlayers.map(p => {
               const d = draft[p.id];
               const isWin = winnerId === p.id;
+              const previewVal = isWin
+                ? '= 0'
+                : (d.rawPoints !== '' ? `×2 = ${Number(d.rawPoints) * 2}` : '×2');
               return `
                 <div class="scroll-friendly p-3 rounded-2xl border transition space-y-2 ${isWin ? 'bg-primary-soft border-[var(--primary)]' : 'bg-subtle border-app'}">
                   <div class="flex items-center justify-between gap-2">
@@ -2107,9 +2838,17 @@
                       ${isWin ? '<span>👑</span>' : ''}
                       <span>${escapeHtml(p.name)}</span>
                     </span>
-                    <input type="number" min="0" max="${fullVal}" inputmode="numeric" placeholder="pts"
-                      data-score-input="${p.id}" value="${isWin ? 0 : d.points}" ${isWin ? 'disabled' : ''}
-                      class="w-20 bg-surface border border-app rounded-xl px-2.5 py-1.5 text-right text-sm font-extrabold tabular-nums text-main focus:outline-none focus:border-[var(--primary)] ${isWin ? 'opacity-70' : ''}" />
+                    <div class="flex items-center gap-1.5 shrink-0">
+                      ${doubled ? `
+                        <span data-doubled-preview="${p.id}"
+                          class="text-[11px] font-extrabold tabular-nums px-2 py-1 rounded-lg ${isWin ? 'bg-primary-soft' : 'bg-gold-soft border'}">
+                          ${previewVal}
+                        </span>
+                      ` : ''}
+                      <input type="number" min="${MIN_LOSER_POINTS}" max="${rawMax}" inputmode="numeric" placeholder="${doubled ? 'raw' : 'pts'}"
+                        data-score-input="${p.id}" value="${isWin ? 0 : d.rawPoints}" ${isWin ? 'disabled' : ''}
+                        class="w-20 bg-surface border border-app rounded-xl px-2.5 py-1.5 text-right text-sm font-extrabold tabular-nums text-main focus:outline-none focus:border-[var(--primary)] ${isWin ? 'opacity-70' : ''}" />
+                    </div>
                   </div>
                   <div class="grid ${rules.allowDrops ? 'grid-cols-2 sm:grid-cols-4' : 'grid-cols-2'} gap-1.5">
                     <button type="button" data-select-winner="${p.id}"
@@ -2119,16 +2858,16 @@
                     ${rules.allowDrops ? `
                       <button type="button" data-chip="${p.id}" data-val="${rules.firstDrop}" data-tag="drop"
                         class="py-1.5 px-2 rounded-lg text-[11px] font-bold border btn-press ${!isWin && d.tag === 'drop' ? 'bg-primary border-transparent' : 'bg-surface border-app text-muted'}">
-                        Drop (${rules.firstDrop})
+                        Drop (${doubled ? `${rules.firstDrop}→${rules.firstDrop * 2}` : rules.firstDrop})
                       </button>
                       <button type="button" data-chip="${p.id}" data-val="${rules.midDrop}" data-tag="mid"
                         class="py-1.5 px-2 rounded-lg text-[11px] font-bold border btn-press ${!isWin && d.tag === 'mid' ? 'bg-primary border-transparent' : 'bg-surface border-app text-muted'}">
-                        Mid (${rules.midDrop})
+                        Mid (${doubled ? `${rules.midDrop}→${rules.midDrop * 2}` : rules.midDrop})
                       </button>
                     ` : ''}
-                    <button type="button" data-chip="${p.id}" data-val="${fullVal}" data-tag="full"
+                    <button type="button" data-chip="${p.id}" data-val="${rawMax}" data-tag="full"
                       class="py-1.5 px-2 rounded-lg text-[11px] font-bold border btn-press ${!isWin && d.tag === 'full' ? 'bg-danger-soft border-transparent' : 'bg-surface border-app text-muted'}">
-                      Full / Wrong (${fullVal})
+                      Full / Wrong (${doubled ? `${rawMax}→${maxSaved}` : rawMax})
                     </button>
                   </div>
                 </div>
@@ -2139,10 +2878,15 @@
           <div class="p-4 border-t border-app bg-surface flex gap-2 shrink-0">
             ${isEdit ? `
               <button type="button" id="delete-round-btn"
-                class="px-4 py-3 rounded-xl bg-danger-soft text-xs font-extrabold btn-press">
-                Delete
+                class="px-4 py-3 rounded-xl text-xs font-extrabold btn-press ${confirmDelete ? 'bg-danger-solid' : 'bg-danger-soft'}">
+                ${confirmDelete ? 'Confirm Delete?' : 'Delete'}
               </button>
-            ` : ''}
+            ` : `
+              <button type="button" id="clear-draft-btn"
+                class="px-3.5 py-3 rounded-xl bg-subtle text-xs font-bold text-muted btn-press">
+                Clear
+              </button>
+            `}
             <button type="button" id="save-round-btn"
               class="flex-1 py-3 rounded-xl bg-primary text-sm font-extrabold btn-press shadow-sm">
               ${isEdit ? 'Save Changes' : `Save Round ${roundNum}`}
@@ -2150,17 +2894,32 @@
           </div>
         `);
 
-        document.getElementById('close-drawer-btn').addEventListener('click', closeDrawer);
+        document.getElementById('close-drawer-btn').addEventListener('click', () => {
+          closeDrawer();
+          render();
+        });
+
+        document.getElementById('clear-draft-btn')?.addEventListener('click', () => {
+          winnerId = null;
+          errorMsg = '';
+          restoredDraft = false;
+          targetPlayers.forEach(p => { draft[p.id] = { rawPoints: '', tag: 'custom' }; });
+          clearRoundDraft();
+          renderDrawer();
+        });
 
         document.querySelectorAll('[data-select-winner]').forEach(btn => {
           btn.addEventListener('click', () => {
             const pid = btn.dataset.selectWinner;
             if (winnerId && winnerId !== pid) {
-              draft[winnerId] = { points: '', tag: 'custom' };
+              draft[winnerId] = { rawPoints: '', tag: 'custom' };
             }
             winnerId = pid;
-            draft[pid] = { points: 0, tag: 'win' };
+            draft[pid] = { rawPoints: 0, tag: 'win' };
             errorMsg = '';
+            confirmDelete = false;
+            restoredDraft = false;
+            persistDraft();
             renderDrawer();
           });
         });
@@ -2169,22 +2928,28 @@
           inp.addEventListener('input', () => {
             const pid = inp.dataset.scoreInput;
             if (pid === winnerId) return;
-            let raw = inp.value;
+            confirmDelete = false;
+            const raw = inp.value;
+            const previewEl = document.querySelector(`[data-doubled-preview="${pid}"]`);
             if (raw === '') {
-              draft[pid].points = '';
+              draft[pid].rawPoints = '';
               draft[pid].tag = 'custom';
+              if (previewEl) previewEl.textContent = '×2';
+              persistDraft();
               return;
             }
             let num = Math.max(0, Number(raw) || 0);
-            if (num > fullVal) {
-              num = fullVal;
-              inp.value = fullVal;
+            if (num > rawMax) {
+              num = rawMax;
+              inp.value = rawMax;
               draft[pid].tag = 'full';
-              showToast(`Capped at ${fullVal} (Full / Wrong)`);
+              showToast(doubled ? `Capped at ${rawMax} raw (${maxSaved} pts)` : `Capped at ${rawMax} (Full / Wrong)`);
             } else {
               draft[pid].tag = 'custom';
             }
-            draft[pid].points = num;
+            draft[pid].rawPoints = num;
+            if (previewEl) previewEl.textContent = `×2 = ${num * 2}`;
+            persistDraft();
           });
         });
 
@@ -2192,14 +2957,24 @@
           btn.addEventListener('click', () => {
             const pid = btn.dataset.chip;
             if (winnerId === pid) winnerId = null;
-            draft[pid].points = Number(btn.dataset.val);
+            draft[pid].rawPoints = Number(btn.dataset.val);
             draft[pid].tag = btn.dataset.tag;
+            errorMsg = '';
+            confirmDelete = false;
+            restoredDraft = false;
+            persistDraft();
             renderDrawer();
           });
         });
 
         document.getElementById('delete-round-btn')?.addEventListener('click', () => {
+          if (!confirmDelete) {
+            confirmDelete = true;
+            renderDrawer();
+            return;
+          }
           state.rounds.splice(editIndex, 1);
+          clearRoundDraft();
           saveMatchState();
           closeDrawer();
           render();
@@ -2207,6 +2982,7 @@
         });
 
         document.getElementById('save-round-btn').addEventListener('click', () => {
+          confirmDelete = false;
           if (!winnerId) {
             errorMsg = 'Please select exactly 1 winner (Win 0) for this round.';
             renderDrawer();
@@ -2216,18 +2992,31 @@
           const scores = {};
           for (const p of targetPlayers) {
             if (p.id === winnerId) {
-              scores[p.id] = { points: 0, tag: 'win' };
+              scores[p.id] = { points: 0, rawPoints: 0, tag: 'win' };
               continue;
             }
-            const raw = draft[p.id].points;
+            const raw = draft[p.id].rawPoints;
             if (raw === '' || raw === null || raw === undefined) {
               errorMsg = `Please enter a score for ${p.name}.`;
               renderDrawer();
               return;
             }
-            let pts = Math.max(0, Number(raw) || 0);
-            if (pts > fullVal) pts = fullVal;
-            scores[p.id] = { points: pts, tag: pts === fullVal ? 'full' : draft[p.id].tag };
+            let rawPts = Number(raw);
+            if (!Number.isFinite(rawPts) || rawPts < 0) {
+              errorMsg = `Enter a valid score for ${p.name}.`;
+              renderDrawer();
+              return;
+            }
+            const isDropTag = draft[p.id].tag === 'drop' || draft[p.id].tag === 'mid';
+            if (!isDropTag && rawPts < MIN_LOSER_POINTS) {
+              errorMsg = `${p.name}: minimum hand score for non-winners is ${MIN_LOSER_POINTS} pts (only the winner gets 0).`;
+              renderDrawer();
+              return;
+            }
+            if (rawPts > rawMax) rawPts = rawMax;
+            const savedPts = rawPts * mult;
+            const finalTag = (!isDropTag && rawPts === rawMax) ? 'full' : draft[p.id].tag;
+            scores[p.id] = { points: savedPts, rawPoints: rawPts, tag: finalTag };
           }
 
           if (isEdit) {
@@ -2237,10 +3026,10 @@
             state.rounds.push({ id: uid(), winnerId, scores, reentries: {} });
           }
 
+          clearRoundDraft();
+
           const updated = computeStats();
-          const doneFixed = rules.format === 'fixed' && state.rounds.length >= rules.totalRounds;
-          const donePool = rules.format === 'pool' && updated.activePlayers.length <= 1;
-          if (!isEdit && (doneFixed || donePool)) {
+          if (!isEdit && isMatchComplete(updated)) {
             state.view = 'summary';
           }
 
@@ -2276,13 +3065,16 @@
       document.getElementById('close-drawer-btn').addEventListener('click', closeDrawer);
     }
 
-    /* --- Drawer C: Late Joiner --- */
+    /* --- Drawer C: Late Joiner (Defaults to 0 pts before Round 1) --- */
     function openLateJoinerDrawer() {
       const stats = computeStats();
-      const highestActive = stats.activePlayers.length > 0
-        ? Math.max(...stats.activePlayers.map(p => p.total))
-        : 0;
-      let startMode = 'highest';
+      const isPool = stats.rules.format === 'pool';
+      const hasRounds = state.rounds.length > 0;
+      const highestActive = stats.highestActive;
+      const highPlusOneAllowed = hasRounds && (!isPool || highestActive <= stats.reentryCutoff);
+      let startMode = !hasRounds ? 'zero' : (highPlusOneAllowed ? 'highest' : 'custom');
+      let draftName = '';
+      let draftCustomScore = '';
 
       function renderDrawer() {
         openDrawerShell(`
@@ -2294,7 +3086,7 @@
             <div>
               <label class="block text-xs font-bold text-muted mb-1">Player Name</label>
               <div class="input-row">
-                <input id="late-name-input" type="text" placeholder="Enter name..." autocomplete="off"
+                <input id="late-name-input" type="text" placeholder="Enter name..." autocomplete="off" value="${escapeHtml(draftName)}"
                   class="bg-subtle border border-app rounded-xl px-3.5 py-2.5 text-sm font-semibold text-main focus:outline-none focus:border-[var(--primary)]" />
               </div>
             </div>
@@ -2305,9 +3097,15 @@
                   class="py-2 rounded-xl text-xs font-bold border ${startMode === 'zero' ? 'bg-primary-soft border-[var(--primary)]' : 'bg-subtle border-app text-muted'}">
                   0 pts
                 </button>
-                <button type="button" data-start-mode="highest"
-                  class="py-2 rounded-xl text-xs font-bold border ${startMode === 'highest' ? 'bg-primary-soft border-[var(--primary)]' : 'bg-subtle border-app text-muted'}">
-                  High + 1 (${highestActive + 1})
+                <button type="button" data-start-mode="highest" ${!highPlusOneAllowed ? 'disabled' : ''}
+                  class="py-2 rounded-xl text-xs font-bold border ${!highPlusOneAllowed
+                    ? 'bg-subtle border-app text-faint opacity-50 cursor-not-allowed'
+                    : startMode === 'highest' ? 'bg-primary-soft border-[var(--primary)]' : 'bg-subtle border-app text-muted'}">
+                  ${!hasRounds
+                    ? 'After R1'
+                    : highPlusOneAllowed
+                      ? `High + 1 (${highestActive + 1})`
+                      : `Locked (>${stats.reentryCutoff})`}
                 </button>
                 <button type="button" data-start-mode="custom"
                   class="py-2 rounded-xl text-xs font-bold border ${startMode === 'custom' ? 'bg-primary-soft border-[var(--primary)]' : 'bg-subtle border-app text-muted'}">
@@ -2315,7 +3113,8 @@
                 </button>
               </div>
               ${startMode === 'custom' ? `
-                <input id="late-custom-score" type="number" min="0" inputmode="numeric" placeholder="Enter starting points"
+                <input id="late-custom-score" type="number" min="0" ${isPool ? `max="${stats.rules.poolLimit - 1}"` : ''} inputmode="numeric"
+                  placeholder="Enter starting points" value="${escapeHtml(draftCustomScore)}"
                   class="mt-2.5 w-full bg-subtle border border-app rounded-xl px-3.5 py-2 text-sm font-bold tabular-nums text-main focus:outline-none focus:border-[var(--primary)]" />
               ` : ''}
             </div>
@@ -2330,24 +3129,40 @@
         `);
 
         document.getElementById('close-drawer-btn').addEventListener('click', closeDrawer);
+        document.getElementById('late-name-input').addEventListener('input', e => { draftName = e.target.value; });
+        document.getElementById('late-custom-score')?.addEventListener('input', e => { draftCustomScore = e.target.value; });
+
         document.querySelectorAll('[data-start-mode]').forEach(btn => {
-          btn.addEventListener('click', () => { startMode = btn.dataset.startMode; renderDrawer(); });
+          btn.addEventListener('click', () => {
+            if (btn.disabled) return;
+            startMode = btn.dataset.startMode;
+            renderDrawer();
+          });
         });
 
         document.getElementById('confirm-late-btn').addEventListener('click', () => {
-          const name = document.getElementById('late-name-input').value.trim();
+          const name = draftName.trim();
           if (!name) { showToast('Enter a player name'); return; }
           let startScore = 0;
-          if (startMode === 'highest') startScore = highestActive + 1;
-          if (startMode === 'custom') startScore = Math.max(0, Number(document.getElementById('late-custom-score')?.value) || 0);
+          if (startMode === 'highest') {
+            if (!highPlusOneAllowed) { showToast(`High + 1 locked above ${stats.reentryCutoff}`); return; }
+            startScore = highestActive + 1;
+          }
+          if (startMode === 'custom') {
+            startScore = Math.max(0, Number(draftCustomScore) || 0);
+          }
+          if (isPool && startScore >= stats.rules.poolLimit) {
+            showToast(`Starting score must be below ${stats.rules.poolLimit}`);
+            return;
+          }
 
           state.players.push({
             id: uid(),
             name,
             joinedRound: state.rounds.length + 1,
-            startingScore: startScore,
-            buyInsPaid: 1
+            startingScore: startScore
           });
+          clearRoundDraft();
           saveMatchState();
           closeDrawer();
           render();
@@ -2565,6 +3380,9 @@
     /* =========================================================================
        9. BOOT APPLICATION
        ========================================================================= */
+    if (navigator.storage && typeof navigator.storage.persist === 'function') {
+      navigator.storage.persist().catch(() => {});
+    }
     initTheme();
     render();
   </script>
