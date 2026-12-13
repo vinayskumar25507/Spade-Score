@@ -1,16 +1,16 @@
-const CACHE_NAME = 'spade-score-v4';
+const CACHE_NAME = 'spade-score-v5';
 const NETWORK_TIMEOUT_MS = 1500; // Fall back to cache if signal hangs past 1.5s
 
 const ASSETS = [
   './',
   './index.html',
+  './styles.css',
   './manifest.json',
   './icon.svg',
   './icon-180.png'
 ];
 
 const RUNTIME_CACHE_HOSTS = [
-  'cdn.tailwindcss.com',
   'fonts.googleapis.com',
   'fonts.gstatic.com'
 ];
@@ -70,7 +70,7 @@ self.addEventListener('fetch', (event) => {
     return;
   }
 
-  // Runtime cache (Stale-While-Revalidate) for Tailwind CDN & Google Fonts
+  // Optional runtime cache (Stale-While-Revalidate) for Google Fonts (falls back to system-ui offline)
   if (RUNTIME_CACHE_HOSTS.includes(url.hostname)) {
     event.respondWith(
       caches.match(event.request).then((cached) => {
